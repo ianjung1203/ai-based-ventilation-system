@@ -1,20 +1,30 @@
 #!/usr/bin/env python3
 """
-AirTiming 통합 수집 스크립트 v3
+AirTiming 통합 수집 스크립트 v4 (AI + 서버 연결)
 
 두 가지 리듬이 동시에 돌아간다.
   [빠른 루프 - 메인 스레드]  0.05초마다 VL53L0X 2대로 출입 판정
   [느린 루프 - 별도 스레드]  10초마다 SCD41 / PMS5003 측정 + 창문(LED) 제어
+                              시계 기준 10초 칸(…:00, :10, :20 …)의 1초 지점에 맞춰 돈다.
+                              AI는 정확히 10초 간격 데이터가 있어야 예측을 하기 때문.
 
 창문 제어 (실제 모터 대신 LED)
-  CO2 >= 1500 ppm  -> 창문 열림 (LED 켜짐)
-  CO2 <  1000 ppm  -> 창문 닫힘 (LED 꺼짐)
-  그 사이 값에서는 직전 상태를 유지한다 (1500 근처에서 깜빡이는 것 방지)
+  AI 모드(기본): 팀 AI(ai/vent_ai.py)가 판단한다. 자세한 연결은 ai_link.py
+    - 여는 판단: 5분 뒤 예측 CO2가 기준(대시보드 설정) 이상인 게 1분(10초마다 6번) 연속이면 넘기 1분 전에 연다.
+      예측이 안 되거나 AI가 배운 범위 밖이어도, 측정 CO2가 2000 이상이면 바로 연다.
+      측정 CO2가 기준 이상이라는 것만으로는 열지 않는다 (--measured-rule 로 예전 방식)
+    - 닫기: 예측한 환기 시간이 끝나거나 목표(기본 800)에 닿으면. 최대 600초, 다시 열기까지 300초 대기
+    - 4500 ppm 보호 열기와 대시보드 수동 버튼은 예측과 상관없이 동작
+    - 실외 미세먼지·기온·비 예보, 실내 미세먼지·습도·온도·인원 규칙 포함
+    - 판단 결과와 센서값을 AWS IoT Core로 보내고, 대시보드 수동 버튼·설정을 받는다
+  단순 모드(--no-ai 또는 AI 파일이 없을 때):
+    CO2 >= 1500 ppm -> 열림 / CO2 < 1000 ppm -> 닫힘 (서버 전송 없음)
 
 테이블
   readings      : 10초마다 환경값 + 재실 추정 + 창문 상태
   events        : 출입 이벤트 (사람/손이 지나갈 때마다 1행)
-  window_events : 창문이 열리거나 닫힐 때마다 1행
+  window_events : 창문이 열리거나 닫힐 때마다 1행 (trigger: AUTO/MANUAL/SAFETY)
+  outbox        : 서버로 보낼 메시지 (보내고 서버가 받았다고 답하면 지움)
 
 배선
   SCD41    I2C bus 1 (0x62)
@@ -25,9 +35,13 @@ AirTiming 통합 수집 스크립트 v3
 
 실행:
   source ~/venv/bin/activate
-  python3 ~/airtiming/collector.py
+  python3 ~/airtiming/collector.py                    # AI(5분 예측·1분 확인·측정 2000) + 서버 연결
+  python3 ~/airtiming/collector.py --measured-rule    # 지금 CO2가 기준 이상이어도 열기 (예전 방식)
+  python3 ~/airtiming/collector.py --no-cloud         # 서버 없이 AI만 (메시지는 outbox에 쌓임)
+  python3 ~/airtiming/collector.py --no-ai            # 예전 1500/1000 단순 규칙
 """
 
+import argparse
 import json
 import logging
 import signal
@@ -50,7 +64,8 @@ from adafruit_extended_bus import ExtendedI2C
 DEVICE_ID = "pi01"
 DB_PATH = Path.home() / "airtiming" / "readings.db"
 
-ENV_INTERVAL_SEC = 10        # 환경값 저장 + 창문 판단 주기
+ENV_INTERVAL_SEC = 10        # 환경값 저장 + 창문 판단 주기 (AI 모델이 10초 고정을 요구)
+SLOT_OFFSET_SEC = 1.0        # 10초 칸이 시작되고 1초 뒤에 읽는다 (…:01, :11, :21 …)
 TOF_INTERVAL_SEC = 0.05      # 거리센서 읽는 주기
 PMS_PORT = "/dev/serial0"
 PMS_WARMUP_SEC = 30          # 이 시간 동안은 PM 값을 기록하지 않음
@@ -58,6 +73,7 @@ SEAL_BOX_MODE = True         # 밀폐 상자 실험이면 True -> SCD41 자동�
 
 # --- 창문(LED) 제어 ---------------------------------------------
 LED_PIN = board.D18          # LED가 연결된 GPIO
+# 아래 두 값은 단순 모드(--no-ai)에서만 쓴다. AI 모드 기준은 대시보드 설정에서 바꾼다.
 CO2_OPEN_PPM = 1500          # 이 이상이면 창문 열림 (LED 켜짐)
 CO2_CLOSE_PPM = 1000         # 이 미만으로 내려가야 창문 닫힘 (LED 꺼짐)
 
@@ -128,6 +144,7 @@ CREATE TABLE IF NOT EXISTS window_events (
     ts          TEXT    NOT NULL,
     action      TEXT    NOT NULL,
     co2         INTEGER,
+    trigger     TEXT,
     synced      INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_r_unsynced ON readings(synced) WHERE synced = 0;
@@ -145,11 +162,12 @@ def open_db():
 
 def migrate(conn):
     """예전 버전으로 만든 DB에 새 컬럼이 없으면 추가한다."""
-    cols = {r[1] for r in conn.execute("PRAGMA table_info(readings)")}
-    for name, typ in (("occupancy", "INTEGER"), ("window_open", "INTEGER")):
+    for table, name, typ in (("readings", "occupancy", "INTEGER"), ("readings", "window_open", "INTEGER"),
+                             ("window_events", "trigger", "TEXT")):
+        cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
         if name not in cols:
-            conn.execute(f"ALTER TABLE readings ADD COLUMN {name} {typ}")
-            log.info("readings 테이블에 %s 컬럼 추가", name)
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {typ}")
+            log.info("%s 테이블에 %s 컬럼 추가", table, name)
     conn.commit()
 
 
@@ -162,8 +180,12 @@ class Window:
         self.led.switch_to_output(value=False)
         self.is_open = False
 
+    def set(self, state):
+        """AI 모드: ai_link.py 가 열기/닫기를 정해서 부른다."""
+        self._set(bool(state))
+
     def update(self, co2):
-        """CO2 값을 보고 상태가 바뀌면 'open' 또는 'close'를, 그대로면 None을 반환."""
+        """단순 모드: CO2 값을 보고 상태가 바뀌면 'open' 또는 'close'를, 그대로면 None을 반환."""
         if co2 is None:
             return None
         if not self.is_open and co2 >= CO2_OPEN_PPM:
@@ -189,8 +211,8 @@ class Window:
 def save_window_event(conn, action, co2):
     try:
         conn.execute(
-            "INSERT INTO window_events (device_id, ts, action, co2) VALUES (?, ?, ?, ?)",
-            (DEVICE_ID, now_utc(), action, co2))
+            "INSERT INTO window_events (device_id, ts, action, co2, trigger) VALUES (?, ?, ?, ?, ?)",
+            (DEVICE_ID, now_utc(), action, co2, "RULE"))
         conn.commit()
     except Exception as e:
         log.error("window_events 저장 실패: %s", e)
@@ -217,7 +239,13 @@ def read_pms(ser, timeout_sec=3.0):
 
 
 # ============================================================ 환경값 + 창문 스레드
-def env_worker(window):
+def next_slot_time():
+    """다음 10초 칸의 SLOT_OFFSET_SEC 지점 (예: 지금 12:00:03.4 -> 12:00:11.0)"""
+    t = time.time()
+    return (t // ENV_INTERVAL_SEC + 1) * ENV_INTERVAL_SEC + SLOT_OFFSET_SEC
+
+
+def env_worker(window, link=None):
     conn = open_db()
 
     scd = None
@@ -244,8 +272,11 @@ def env_worker(window):
         log.error("PMS5003 열기 실패: %s", e)
     pms_ready_at = time.monotonic() + PMS_WARMUP_SEC
 
-    while not stop.is_set():
-        start = time.monotonic()
+    # "마지막 실행 + 10초"로 돌면 읽는 시간만큼 조금씩 밀려서 10초 칸을 건너뛰게 되고,
+    # 그때마다 AI가 기록을 지우고 처음부터 다시 쌓는다(예측 5분 동안 멈춤). 그래서 시계 기준 칸에 맞춘다.
+    wake_at = next_slot_time()
+    while not stop.wait(max(0.0, wake_at - time.time())):
+        now = time.time()
         row = {
             "device_id": DEVICE_ID, "ts": now_utc(),
             "co2": None, "temp": None, "rh": None,
@@ -272,8 +303,16 @@ def env_worker(window):
             except Exception as e:
                 log.error("PMS5003 읽기 실패: %s", e)
 
+        with _occ_lock:
+            row["occupancy"] = _occupancy
+
         # 창문(LED) 제어
-        if window is not None:
+        ai_note = None
+        if link is not None:
+            ai_note = link.on_env(row, now)        # AI 판단 + LED + 서버 메시지
+            if window is not None:
+                row["window_open"] = int(window.is_open)
+        elif window is not None:
             action = window.update(row["co2"])
             if action == "open":
                 log.info("창문 열림 (CO2 %d ppm >= %d) -> LED 켜짐",
@@ -285,9 +324,6 @@ def env_worker(window):
                 save_window_event(conn, "close", row["co2"])
             row["window_open"] = int(window.is_open)
 
-        with _occ_lock:
-            row["occupancy"] = _occupancy
-
         try:
             conn.execute(
                 """INSERT OR IGNORE INTO readings
@@ -295,11 +331,12 @@ def env_worker(window):
                    VALUES (:device_id, :ts, :co2, :temp, :rh,
                            :pm1, :pm25, :pm10, :occupancy, :window_open)""", row)
             conn.commit()
-            log.info("ENV %s", json.dumps(row, ensure_ascii=False))
+            short = {k: row[k] for k in ("co2", "temp", "rh", "pm25", "occupancy", "window_open")}
+            log.info("ENV %s%s", json.dumps(short, ensure_ascii=False), f" | AI {ai_note}" if ai_note else "")
         except Exception as e:
             log.error("readings 저장 실패: %s", e)
 
-        stop.wait(max(0, ENV_INTERVAL_SEC - (time.monotonic() - start)))
+        wake_at = next_slot_time()
 
     conn.close()
     if ser:
@@ -349,7 +386,7 @@ def save_event(conn, direction, duration_ms, occ):
         log.error("events 저장 실패: %s", e)
 
 
-def tof_loop(conn, s1, s2, th1, th2):
+def tof_loop(conn, s1, s2, th1, th2, link=None):
     """
     idle   -> 둘 중 하나가 가려지면 active, 어느 쪽이 먼저인지 기록
     active -> 둘 다 CLEAR_DEBOUNCE_SEC 동안 비면 종료하고 방향 판정
@@ -418,6 +455,8 @@ def tof_loop(conn, s1, s2, th1, th2):
                     save_event(conn, direction, int(dur * 1000), occ)
                     log.info("출입: %s (%.2fs) -> 현재 %d명",
                              "들어옴" if direction == "in" else "나감", dur, occ)
+                    if link is not None:
+                        link.on_occupancy(direction, occ)   # 서버 occupancy 메시지
                 first = None
                 seen1 = seen2 = False
 
@@ -425,18 +464,60 @@ def tof_loop(conn, s1, s2, th1, th2):
 
 
 # ============================================================ main
+def parse_args():
+    ap = argparse.ArgumentParser(description="AirTiming 수집 + AI + 서버 연결")
+    ap.add_argument("--no-ai", action="store_true", help="AI 없이 1500/1000 단순 규칙만")
+    ap.add_argument("--no-cloud", action="store_true", help="서버에 접속하지 않음 (메시지는 outbox에 쌓임)")
+    ap.add_argument("--measured-rule", action="store_true",
+                    help="예측뿐 아니라 지금 CO2가 기준 이상일 때도 연다 (예전 방식)")
+    ap.add_argument("--allow-synthetic", action="store_true",
+                    help="--measured-rule 과 같이 쓸 때, 합성 데이터 모델의 예측도 판단에 사용")
+    ap.add_argument("--endpoint", default=None, help="AWS IoT 주소 (기본: 팀 서버)")
+    ap.add_argument("--port", type=int, default=8883, choices=[8883, 443],
+                    help="학교망에서 8883이 막히면 443")
+    ap.add_argument("--certs", default=None, help="인증서 폴더 (기본 ~/airtiming/certs)")
+    return ap.parse_args()
+
+
+def get_tof_count():
+    with _occ_lock:
+        return _occupancy
+
+
 def main():
+    args = parse_args()
     conn = open_db()
     conn.executescript(SCHEMA)
     migrate(conn)
 
     window = None
     try:
-        window = Window(LED_PIN)
-        log.info("창문(LED) 준비 완료: CO2 %d ppm 이상 열림 / %d ppm 미만 닫힘",
-                 CO2_OPEN_PPM, CO2_CLOSE_PPM)
+        window = Window(LED_PIN)    # 시작할 때 LED 꺼짐 = 창문 닫힘 (SAD: 시작 시 닫힘)
+        log.info("창문(LED) 준비 완료")
     except Exception as e:
         log.error("LED 초기화 실패, 창문 제어 없이 진행: %s", e)
+
+    link = None
+    if not args.no_ai:
+        try:
+            import ai_link
+            kw = {"allow_synthetic": args.allow_synthetic, "prediction_only": not args.measured_rule,
+                  "cloud": not args.no_cloud, "port": args.port}
+            if args.endpoint:
+                kw["endpoint"] = args.endpoint
+            if args.certs:
+                kw["cert_dir"] = Path(args.certs).expanduser()
+            link = ai_link.AiLink(window, DB_PATH, DEVICE_ID, get_tof_count, stop, **kw)
+            link.start()
+        except ImportError as e:      # ai 폴더가 없거나 numpy 미설치
+            link = None
+            log.error("AI 연결 실패 -> 단순 규칙으로 진행: %s", e)
+        except Exception as e:
+            link = None
+            log.exception("AI 연결 실패 -> 단순 규칙으로 진행: %s", e)
+    if link is None:
+        log.info("단순 모드: CO2 %d ppm 이상 열림 / %d ppm 미만 닫힘 (서버 전송 없음)",
+                 CO2_OPEN_PPM, CO2_CLOSE_PPM)
 
     s1 = s2 = None
     try:
@@ -449,13 +530,13 @@ def main():
         s1 = s2 = None
         log.error("VL53L0X 초기화 실패, 출입 감지 없이 진행: %s", e)
 
-    t = threading.Thread(target=env_worker, args=(window,), daemon=True)
+    t = threading.Thread(target=env_worker, args=(window, link), daemon=True)
     t.start()
 
     if s1 and s2:
         try:
             th1, th2 = measure_baseline(s1, s2)
-            tof_loop(conn, s1, s2, th1, th2)
+            tof_loop(conn, s1, s2, th1, th2, link)
         except Exception as e:
             log.error("출입 감지 중단, 환경 수집은 계속: %s", e)
             stop.wait()
@@ -463,6 +544,8 @@ def main():
         stop.wait()
 
     t.join(timeout=15)
+    if link is not None:
+        link.shutdown()            # 열려 있으면 닫고 서버에 알림, AI 상태 저장
     if window is not None:
         window.off()
     conn.close()

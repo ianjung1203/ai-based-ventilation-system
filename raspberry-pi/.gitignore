@@ -17,3 +17,9 @@ certs/
 *.key
 config.ini
 .vent_seq
+
+# API 키와 실행 중 생기는 파일 (파이에만 둔다). 팀 AI 코드(ai/)는 저장소에 포함
+.env
+agent_state.json
+ai_settings.json
+*.tmp

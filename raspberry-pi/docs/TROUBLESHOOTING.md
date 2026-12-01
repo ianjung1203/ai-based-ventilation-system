@@ -51,4 +51,29 @@
 | 접속 직후 끊김 | 같은 `vent-01`로 다른 프로그램(`fake_pi.py` 등)이 접속 중 | 다른 쪽을 끄고 다시 |
 | 발행 후 끊김 | 정책이 `vent/vent-01/*` 발행을 허용하지 않음 | 대원에게 정책 확인 요청 |
 | 명령 수신: 없음 | 기다리는 동안 대시보드 버튼을 안 누름 | `--wait 600`으로 시간을 늘리고 수동 열기 누르기 |
-| 대시보드에 온라인인데 측정값이 안 나옴 | 측정값 카드는 `telemetry`만 읽는데, 아직 heartbeat만 보냄 (서버·대시보드 문제 아님) | `--telemetry`로 1건 보내 확인. 주기 전송은 다음 단계 |
+| 대시보드에 온라인인데 측정값이 안 나옴 | 측정값 카드는 `telemetry`만 읽는데, `cloud_test.py`는 heartbeat만 보냄 | `collector.py`(AI 모드)를 실행하면 10초마다 보냄 |
+
+## AI 연결 (`collector.py` + `ai_link.py`)
+
+| 증상 | 원인 | 해결 |
+| --- | --- | --- |
+| `AI 연결 실패 -> 단순 규칙으로 진행: ... 불러오지 못했습니다` | `~/airtiming/ai/`에 파일이 없음 | SETUP 11단계대로 4개 파일 `scp` |
+| `vent_ai.py 가 옛 버전입니다` | 팀원 원본 `vent_ai.py`를 그대로 올림 | 저장소 `raspberry-pi/ai/`의 수정본을 `~/airtiming/ai/`에 다시 `scp` |
+| `... No module named 'numpy'` | numpy 미설치 | `source ~/venv/bin/activate` 후 `pip install -r ~/airtiming/requirements.txt` |
+| `에어코리아·기상청 키가 없습니다` | `~/airtiming/ai/.env` 없음 | `.env`를 `scp`로 옮기기 (`ls -a`로 확인) |
+| CO₂가 기준보다 높은데 `AI HOLD PREDICTION_UNAVAILABLE` | 예측 전용 모드라 예측이 준비될 때까지(시작 후 약 5분) 열지 않음 | 5분 기다리기. 계속되면 `예측 준비 중(n/31)`이 처음부터 다시 세는지 확인 |
+| CO₂가 기준보다 높은데 `AI HOLD PREDICTION_NOT_CONFIRMED` | AI 예측으로는 5분 뒤 기준 아래라고 봄, 또는 1분(6번) 연속 확인 전 | 1분 기다리기. 2000이 되면 측정 기준으로 열림. 예전처럼 하려면 `--measured-rule` |
+| `AI HOLD PREDICTION_OUT_OF_RANGE`, 로그에 `(학습 범위 밖)` | CO₂가 너무 빨리 오름(1분 약 120ppm, 5분 약 500ppm 초과) 또는 약 2980 초과 → 모델이 예측을 믿지 않음 | CO₂를 천천히 올리기(발효병). 2000이 되면 측정 기준으로 열림 |
+| `ventilation_model.py 가 옛 버전입니다` | 팀원 원본 모델 파일을 올림 | 저장소 `raspberry-pi/ai/`의 수정본을 `~/airtiming/ai/`에 다시 `scp` |
+| 예측은 기준을 넘는데 `AI HOLD NO_OCCUPANTS` | 인원 0명이면 예측만으로 여는 환기를 취소하는 팀 추가 규칙 | 출입 센서 확인, 또는 대시보드 실험 화면에서 인원 고정 1명 이상 |
+| CO₂가 높은데 `AI HOLD OUTDOOR_DATA_STALE`, LED 안 켜짐 | 실외 정보를 2시간 넘게 못 받음 → AI가 보수적으로 안 엶 | `python3 vent_ai.py outdoor`로 확인. 안 되면 대시보드 시나리오로 실외값 지정 |
+| `예측 준비 중(n/31)`이 계속 처음부터 다시 셈 | 10초 칸이 빠지거나 센서값이 30초 넘게 없음 | `ENV` 로그 시각이 10초 간격인지, `pm25`·`co2`가 `null`로 계속 나오는지 확인 |
+| `AI HOLD INVALID_SENSOR_INPUT` | 센서값이 없음 (시작 30초는 PMS5003 워밍업이라 정상) | 30초 넘게 계속되면 센서 배선 확인 |
+| LED가 켜졌는데 CO₂가 안 내려감 | LED는 신호일 뿐 | 뚜껑을 직접 열기 |
+| LED가 1~2분 만에 꺼짐 | AI가 계산한 환기 시간이 끝남 (목표 800ppm 예상) | 정상. 다시 열기까지 300초 대기 |
+| CO₂가 높은데 `AI OPEN`인데 LED가 그대로 | 대시보드에서 '자동 환기'가 꺼져 있음, 또는 수동 버튼 뒤 600초 | 대시보드 설정 확인, 600초 기다리기 |
+| `대시보드 기준값 ... 적용하지 않습니다` | 목표 < 기준 < 3000, 기준 ≤ 예외 < 4500 이 아님 | 대시보드에서 값 다시 설정 |
+| `Shadow 구독 거부` 또는 `Shadow 요청 직후 연결이 끊겼습니다` | 사물 정책에 Shadow 권한이 없음 | 대원에게 `$aws/things/vent-01/shadow/*` 권한 추가 요청. 그동안 설정 받기만 꺼지고 나머지는 정상 |
+| `서버 연결 끊김`이 반복 | 같은 `vent-01`로 `cloud_test.py`·`fake_pi.py`가 동시에 접속 | 다른 쪽 끄기 |
+| `outbox` 행 수가 계속 늘어남 | 서버에 못 보내는 중 | 로그에서 `서버 연결됨`이 있는지, 인터넷·인증서 확인 |
+| 대시보드 예측 그래프가 안 나옴 | 파이는 SAD대로 `horizons`를 보내는데 대시보드가 다른 이름을 읽음 | 정훈에게 `format.js` 수정 요청 |

@@ -187,21 +187,23 @@ dtoverlay=i2c-gpio,bus=3,i2c_gpio_sda=23,i2c_gpio_scl=24
 
 ## 8. 실행과 자동 실행 등록
 
-손으로 먼저 돌려 봅니다.
+손으로 먼저 돌려 봅니다. AI 파일을 아직 안 올렸으면 단순 모드(1500/1000 규칙)로 돕니다. AI 연결은 11단계.
 
 ```
 [파이] python3 ~/airtiming/collector.py
 ```
 
-정상 로그:
+정상 로그 (단순 모드):
 
 ```
-창문(LED) 준비 완료: CO2 1500 ppm 이상 열림 / 1000 ppm 미만 닫힘
+창문(LED) 준비 완료
+AI 연결 실패 -> 단순 규칙으로 진행: ... 팀 AI(vent_ai.py, ventilation_model.py)를 불러오지 못했습니다
+단순 모드: CO2 1500 ppm 이상 열림 / 1000 ppm 미만 닫힘 (서버 전송 없음)
 VL53L0X 2대 준비 완료
 기준 거리 측정 중 (5초). 센서 앞을 비워 두세요.
 1번 기준 거리 248mm (241~255) -> 173mm 미만이면 가려짐
 출입 감지 시작
-ENV {"device_id": "pi01", "co2": 712, ...}
+ENV {"co2": 712, "temp": 23.4, "rh": 41.2, "pm25": 13, "occupancy": 0, "window_open": 0}
 출입: 들어옴 (0.42s) -> 현재 1명
 창문 열림 (CO2 1623 ppm >= 1500) -> LED 켜짐
 ```
@@ -246,7 +248,8 @@ ENV {"device_id": "pi01", "co2": 712, ...}
 ### 테스트
 
 `[PC]` 명령은 노트북의 저장소 폴더(`ai-based-ventilation-system`)에서 실행합니다.
-**테스트하는 동안 대원의 `fake_pi.py`는 꺼 둡니다.** 같은 `vent-01`로 둘이 접속하면 서로 끊어 냅니다.
+**테스트하는 동안 대원의 `fake_pi.py`와 파이의 `collector.py`(자동 실행 서비스 포함)는 꺼 둡니다.**
+같은 `vent-01`로 둘이 접속하면 서로 끊어 냅니다. 서비스는 `sudo systemctl stop airtiming-collector`로 끕니다.
 
 ```
 [PC]   scp raspberry-pi\tools\cloud_test.py yuno@claudeaiot.local:~/airtiming/tools/
@@ -280,6 +283,128 @@ ENV {"device_id": "pi01", "co2": 712, ...}
 
 ---
 
+## 11. AI 연결 (팀 AI 모델 + 서버 전송)
+
+`collector.py`가 팀 AI로 창문을 판단하고, 센서값·예측·권고를 서버로 보내고, 대시보드 버튼·설정을 받게 합니다.
+연결 코드는 `ai_link.py`이고, 팀 AI 파일은 저장소 `raspberry-pi/ai/`의 2026-11-30 수정본을 씁니다.
+
+### 준비물
+
+저장소 `raspberry-pi/ai/`의 3개 파일과 API 키 파일:
+
+| 파일 | 내용 |
+| --- | --- |
+| `vent_ai.py` | AI + 외부 API + 추가 규칙 + 서버 메시지 형식 (**2026-11-30 수정본**, 옛 버전이면 단순 모드로 돎) |
+| `ventilation_model.py` | 예측 모델·기본 판단 규칙 |
+| `model.npz` | 학습된 가중치 |
+| `.env` | 에어코리아·기상청 API 키 — **비밀. 저장소에 없음** (노트북의 `C:\Users\yunsa\SSU\3third\2session\클라우드\ai`에만 있음) |
+
+### 파일 옮기기
+
+`[PC]`는 PowerShell입니다. 먼저 파이에 폴더를 만들고, 서비스가 돌고 있으면 끕니다.
+
+```
+[파이] mkdir -p ~/airtiming/ai
+[파이] sudo systemctl stop airtiming-collector
+[PC]   cd C:\Users\yunsa\SSU\3third\2session\aiot\ai-based-ventilation-system
+[PC]   scp raspberry-pi\collector.py raspberry-pi\ai_link.py raspberry-pi\requirements.txt yuno@claudeaiot.local:~/airtiming/
+[PC]   scp raspberry-pi\ai\vent_ai.py raspberry-pi\ai\ventilation_model.py raspberry-pi\ai\model.npz yuno@claudeaiot.local:~/airtiming/ai/
+[PC]   scp C:\Users\yunsa\SSU\3third\2session\클라우드\ai\.env yuno@claudeaiot.local:~/airtiming/ai/
+[파이] chmod 600 ~/airtiming/ai/.env
+[파이] ls -a ~/airtiming/ai
+```
+
+`ls -a`에 4개 파일이 모두 보여야 합니다. `.env`는 점으로 시작해서 `-a` 없이는 안 보입니다.
+
+### 라이브러리 설치
+
+AI 모델이 `numpy`를 씁니다.
+
+```
+[파이] source ~/venv/bin/activate
+[파이] pip install -r ~/airtiming/requirements.txt
+[파이] python3 -c "import numpy; print(numpy.__version__)"
+```
+
+### 실외 정보 확인
+
+```
+[파이] cd ~/airtiming/ai
+[파이] python3 vent_ai.py outdoor
+[파이] cd ~
+```
+
+PM2.5, 기온, 습도가 숫자로 나오면 됩니다. **실외 정보가 2시간 넘게 없으면 AI는 창문을 새로 열지 않습니다**(보수적 동작).
+키가 없거나 학교망에서 막히면 대시보드의 시나리오 설정으로 실외 값을 넣어 시연할 수 있습니다.
+
+### 실행
+
+```
+[파이] python3 ~/airtiming/collector.py
+```
+
+정상 로그:
+
+```
+창문(LED) 준비 완료
+AI 준비: 모델 yeoreojo-20261124T150836Z (SYNTHETIC_OR_MIXED), 기준 1000/800 ppm, 상태 복구 없음(새로 시작)
+판단 방식: 5분 뒤 예측 CO2가 기준 이상인 게 60초 연속이면 엶(넘기 60초 전). 측정 CO2 2000 ppm 이상이면 예측 없이 바로 엶. ...
+서버 연결 시도: a3kpxm984jauzv-ats.iot.ap-southeast-2.amazonaws.com:8883 (vent-01)
+서버 연결됨
+실외 정보: PM2.5 18.0, 기온 6.1℃, 습도 55.0% (동작구)           <- 숫자는 예시
+ENV {"co2": 955, ..., "pm25": null, ...} | AI HOLD INVALID_SENSOR_INPUT        <- 처음 30초는 PMS5003 워밍업
+ENV {"co2": 973, ..., "pm25": 10, ...} | AI HOLD PREDICTION_UNAVAILABLE | 예측 준비 중(1/31)
+...
+ENV {"co2": 985, ...} | AI HOLD CO2_BELOW_THRESHOLD | 5분 뒤 1021ppm 확인 3   <- 5분 뒤부터 예측
+ENV {"co2": 1004, ...} | AI SCHEDULED PREDICTED_THRESHOLD_CROSSING | ...   <- 예측이 기준 초과를 1분(6번) 연속 확인
+창문 열림 (AUTO) -> LED 켜짐
+```
+
+LED가 켜지면 **뚜껑을 열고**, 꺼지면 닫습니다. LED는 신호일 뿐이라 뚜껑을 안 열면 CO₂가 내려가지 않습니다.
+
+대시보드에서 확인할 것:
+
+1. 측정값 카드에 CO₂·온습도·PM2.5·인원·실외값이 10초마다 바뀜
+2. 수동 열기 → LED가 켜지고, 지정한 시간 뒤 꺼짐
+3. 설정에서 기준 CO₂를 바꾸면 파이 로그에 `설정 적용: 기준 ...`이 나오고, "파이 보고값"이 바뀜
+4. 5분 뒤부터 예측 데이터 (그래프 점선은 정훈 쪽 수정 후 표시)
+
+### 실행 옵션
+
+| 옵션 | 용도 |
+| --- | --- |
+| `--measured-rule` | 예측뿐 아니라 지금 CO2가 기준 이상일 때도 엶 (예전 방식). 예측이 이상하게 나올 때 비교용 |
+| `--port 443` | 학교망에서 8883 포트가 막혔을 때 |
+| `--no-cloud` | 서버 없이 AI만 (메시지는 outbox에 쌓였다가 다음에 서버 연결되면 전송) |
+| `--no-ai` | 예전 1500/1000 단순 규칙 |
+
+자동 실행 서비스에 옵션을 넣으려면 `airtiming-collector.service`의 `ExecStart` 줄 끝에 붙이고 다시 등록합니다.
+
+```
+[파이] sudo cp ~/airtiming/airtiming-collector.service /etc/systemd/system/
+[파이] sudo systemctl daemon-reload
+[파이] sudo systemctl restart airtiming-collector
+[파이] journalctl -u airtiming-collector -f
+```
+
+### 파이에 생기는 파일
+
+| 파일 | 내용 |
+| --- | --- |
+| `~/airtiming/readings.db` 의 `outbox` 테이블 | 서버로 보낼 메시지. 평소에는 거의 비어 있음 |
+| `~/airtiming/agent_state.json` | AI 상태 (재시작할 때 이어서 사용) |
+| `~/airtiming/ai_settings.json` | 마지막으로 적용한 대시보드 설정 |
+| `~/airtiming/.vent_seq` | 메시지 번호 (`cloud_test.py`와 같이 씀) |
+
+처음부터 다시 시작하고 싶으면 서비스를 끄고 `agent_state.json`, `ai_settings.json`을 지웁니다.
+
+```
+[파이] sqlite3 ~/airtiming/readings.db "SELECT COUNT(*) FROM outbox;"
+[파이] sqlite3 ~/airtiming/readings.db "SELECT * FROM window_events ORDER BY id DESC LIMIT 10;"
+```
+
+---
+
 ## 센서 메모
 
 - **SCD41**: 측정 주기 5초. 밀폐 상자에서는 자동보정(ASC)을 꺼야 합니다.
@@ -288,4 +413,5 @@ ENV {"device_id": "pi01", "co2": 712, ...}
 - **PMS5003**: 전원 후 30초 워밍업 필요. 1000 µg/m³ 부근에서 포화됩니다.
 - **VL53L0X**: 8190은 "측정 범위 밖"이지 고장이 아닙니다.
   투명 아크릴은 적외선이 통과해 잘 안 잡히므로 맞은편에 흰 종이를 붙입니다.
-- **LED**: 실제로 환기를 하지 않으므로, 밀폐 상자에서 LED가 꺼지는 것까지 보려면 뚜껑을 열어 직접 환기해야 합니다.
+- **LED**: 실제로 환기를 하지 않으므로, LED가 켜지면 뚜껑을 열어 직접 환기해야 합니다.
+  안 열면 AI는 환기했다고 믿고 몇 분 뒤 닫았다가 300초 뒤 다시 엽니다. CO₂는 계속 올라갑니다.

@@ -1,0 +1,3 @@
+numpy>=1.24
+# 파이에서 MQTT 접속(pi_example.py)할 때만
+paho-mqtt>=2.0

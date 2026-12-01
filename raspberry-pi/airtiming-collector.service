@@ -1,5 +1,5 @@
 [Unit]
-Description=AirTiming sensor collector
+Description=AirTiming sensor collector + AI
 After=network-online.target
 Wants=network-online.target
 
@@ -7,6 +7,7 @@ Wants=network-online.target
 Type=simple
 User=yuno
 WorkingDirectory=/home/yuno/airtiming
+# 옵션은 줄 끝에 붙인다. 예: ... collector.py --allow-synthetic   (docs/SETUP.md 11단계)
 ExecStart=/home/yuno/venv/bin/python /home/yuno/airtiming/collector.py
 Restart=always
 RestartSec=10

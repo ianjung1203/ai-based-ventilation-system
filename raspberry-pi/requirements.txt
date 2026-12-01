@@ -3,3 +3,4 @@ adafruit-circuitpython-vl53l0x
 adafruit-extended-bus
 pyserial
 paho-mqtt>=2.1
+numpy>=1.24
